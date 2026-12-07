@@ -17,9 +17,10 @@ UMBRAL_VIBRACION_G = 0.15  # cuánto se aleja de 1 g
 VENTANA = 15               # lecturas analizadas (unos 0,3 s)
 MUESTRAS_VIBRACION = 4     # lecturas agitadas dentro de la ventana
 UMBRAL_INCLINACION = 25    # grados (en X o en Y) respecto a la posición inicial
-MOSTRAR_PANEL = True       # resumen sencillo en la consola (para calibrar)
+MOSTRAR_PANEL = True       # resumen periódico en consola (tabla)
 MOSTRAR_JSON = False       # True: imprime también el mensaje completo
-PANEL_MS = 500             # cada cuánto se actualiza el resumen
+PANEL_MS = 5000            # cada cuánto se imprime la fila normal (evita spam)
+FILAS_ENCABEZADO = 20      # cada cuántas filas se repite el encabezado de la tabla
 MUESTRAS_CAIDA = 3         # lecturas seguidas para confirmar caída
 ESPERA_REPETIR_MS = 3000   # evita repetir el mismo evento sin parar
 ENVIO_NORMAL_MS = 10000
@@ -111,16 +112,59 @@ MAX_PENDIENTES = 100       # eventos que se guardan sin conexión (si se llena, 
 ESPERA_REINTENTO_MS = 15000
 TIEMPO_WIFI_MS = 15000     # cuánto esperar al Wi-Fi antes de reintentar
 ENVIOS_POR_VUELTA = 5      # eventos guardados que se envían en cada vuelta
+AVISO_WIFI_MS = 500        # duración de cada encendido/apagado al conectar al Wi-Fi
+AVISO_WIFI_VECES = 3
 
 cliente = None
 wifi = None
 conectando = False
 inicio_conexion = 0
 ultimo_intento = None
+wifi_conectado = False
+aviso_wifi_pendiente = False
+aviso_wifi_pasos = 0
+aviso_wifi_siguiente = 0
 hora_ok = False
+hora_avisada = False
 ref_epoch = 0
 ref_ticks = 0
+ultimo_error_mqtt = None
+ultimo_aviso_wifi_estado = None
+inicio_ms = time.ticks_ms()
+filas_log = 0
 pendientes = []            # lista de (instante, tipo, mensaje)
+
+
+def estado_red():
+    if not USAR_WIFI:
+        return "Apagado"
+    if cliente is not None:
+        return "MQTT OK"
+    if wifi_conectado:
+        return "WiFi OK"
+    if conectando:
+        return "Conect..."
+    return "Sin WiFi"
+
+
+def imprimir_encabezado():
+    print("Tiempo   | Tipo         | Fuerza | Inc X | Inc Y | Red       | Nota")
+    print("---------+--------------+--------+-------+-------+-----------+---------------------------")
+
+
+def log_tabla(ahora, tipo, fuerza=None, inc_x=None, inc_y=None, nota=""):
+    global filas_log
+    if filas_log % FILAS_ENCABEZADO == 0:
+        imprimir_encabezado()
+    filas_log += 1
+    seg = time.ticks_diff(ahora, inicio_ms) // 1000
+    tiempo = "%02d:%02d:%02d" % (seg // 3600, (seg // 60) % 60, seg % 60)
+    f_txt = "%5.2fg" % fuerza if fuerza is not None else "    --"
+    x_txt = "%4d°" % inc_x if inc_x is not None else "   --"
+    y_txt = "%4d°" % inc_y if inc_y is not None else "   --"
+    print("%s | %-12s | %6s | %5s | %5s | %-9s | %s" % (
+        tiempo, tipo, f_txt, x_txt, y_txt, estado_red(), nota
+    ))
 
 
 def fecha_de(instante):
@@ -135,11 +179,14 @@ def fecha_de(instante):
 def conectar_red(ahora):
     """Conecta al Wi-Fi y al bróker SIN detener la lectura del sensor. True si hay conexión."""
     global cliente, wifi, conectando, inicio_conexion, ultimo_intento
-    global hora_ok, ref_epoch, ref_ticks
+    global wifi_conectado, aviso_wifi_pendiente, hora_ok, hora_avisada, ref_epoch, ref_ticks
+    global ultimo_error_mqtt, ultimo_aviso_wifi_estado
     if cliente is not None:
         if wifi is not None and not wifi.isconnected():
             cliente = None                     # se cayó el Wi-Fi
-            print("Se perdió el Wi-Fi: los eventos se guardan")
+            wifi_conectado = False
+            ultimo_aviso_wifi_estado = "perdido"
+            log_tabla(ahora, "RED", nota="Se perdió el Wi-Fi | guardando en cola")
         else:
             return True
     if ultimo_intento is not None and time.ticks_diff(ahora, ultimo_intento) < ESPERA_REINTENTO_MS:
@@ -150,16 +197,28 @@ def conectar_red(ahora):
         wifi = network.WLAN(network.STA_IF)
         wifi.active(True)
     if not wifi.isconnected():
+        wifi_conectado = False
         if not conectando:
             wifi.connect(s.WIFI_NOMBRE, s.WIFI_CLAVE)
             conectando = True
             inicio_conexion = ahora
+            if ultimo_aviso_wifi_estado != "intentando":
+                ultimo_aviso_wifi_estado = "intentando"
+                log_tabla(ahora, "RED", nota="Buscando Wi-Fi: %s" % s.WIFI_NOMBRE)
         elif time.ticks_diff(ahora, inicio_conexion) > TIEMPO_WIFI_MS:
             wifi.disconnect()
             conectando = False
             ultimo_intento = ahora
+            if ultimo_aviso_wifi_estado != "timeout":
+                ultimo_aviso_wifi_estado = "timeout"
+                log_tabla(ahora, "RED", nota="Wi-Fi sin respuesta (reintento en %ds)" % (ESPERA_REINTENTO_MS // 1000))
         return False
     conectando = False
+    if not wifi_conectado:
+        wifi_conectado = True
+        aviso_wifi_pendiente = True
+        ultimo_aviso_wifi_estado = "conectado"
+        log_tabla(ahora, "RED", nota="Wi-Fi conectado (%s)" % s.WIFI_NOMBRE)
     if not hora_ok:
         import ntptime
         for _ in range(3):
@@ -171,18 +230,23 @@ def conectar_red(ahora):
                 break
             except Exception:
                 time.sleep_ms(300)
-        if not hora_ok:
-            print("No se pudo obtener la hora de internet: timestamp quedará vacío")
+        if not hora_ok and not hora_avisada:
+            hora_avisada = True
+            log_tabla(ahora, "RED", nota="Sin hora NTP (timestamp = null)")
     try:
         from umqtt.simple import MQTTClient
         nuevo = MQTTClient(DEVICE_ID, s.MQTT_HOST, port=s.MQTT_PORT,
                            user=s.MQTT_USER, password=s.MQTT_PASSWORD)
         nuevo.connect()
         cliente = nuevo
-        print("Conectado a Wi-Fi y MQTT | eventos guardados por enviar: %d" % len(pendientes))
+        ultimo_error_mqtt = None
+        log_tabla(ahora, "RED", nota="MQTT conectado | Cola: %d" % len(pendientes))
         return True
     except Exception as error:
-        print("Error de MQTT:", error)
+        err_txt = str(error)
+        if err_txt != ultimo_error_mqtt:
+            ultimo_error_mqtt = err_txt
+            log_tabla(ahora, "RED", nota="Error MQTT: %s" % err_txt)
         ultimo_intento = ahora
         return False
 
@@ -190,7 +254,7 @@ def conectar_red(ahora):
 def publicar(evento, instante):
     """Guarda el evento y lo envía en cuanto haya conexión."""
     if MOSTRAR_JSON:
-        print(json.dumps(evento))
+        print("JSON:", json.dumps(evento))
     if not USAR_WIFI:
         return
     tipo = evento["tipo_evento"]
@@ -203,12 +267,10 @@ def publicar(evento, instante):
         else:
             pendientes.pop(0)
     pendientes.append((instante, tipo, json.dumps(evento)))
-    if cliente is None and tipo != "normal":
-        print("    Sin conexión: evento guardado (%d por enviar)" % len(pendientes))
 
 
 def enviar_pendientes(ahora):
-    global cliente, ultimo_intento
+    global cliente, ultimo_intento, ultimo_error_mqtt
     if not USAR_WIFI or not conectar_red(ahora):
         return
     enviados = 0
@@ -221,9 +283,38 @@ def enviar_pendientes(ahora):
             pendientes.pop(0)
             enviados += 1
     except Exception as error:
-        print("Se perdió la conexión con el bróker:", error)
+        err_txt = str(error)
+        if err_txt != ultimo_error_mqtt:
+            ultimo_error_mqtt = err_txt
+            log_tabla(ahora, "RED", nota="Se perdió MQTT: %s" % err_txt)
         cliente = None
         ultimo_intento = ahora
+
+
+def actualizar_aviso_wifi(ahora):
+    """Enciende LED y buzzer 3 veces (0,5 s c/u) al conectar al Wi-Fi, sin detener el sensor."""
+    global aviso_wifi_pendiente, aviso_wifi_pasos, aviso_wifi_siguiente
+    if fuerte_activa or incl_activa:
+        aviso_wifi_pendiente = False
+        aviso_wifi_pasos = 0
+        return
+    if aviso_wifi_pendiente and fin_alarma is None:
+        aviso_wifi_pendiente = False
+        aviso_wifi_pasos = AVISO_WIFI_VECES * 2 - 1
+        aviso_wifi_siguiente = time.ticks_add(ahora, AVISO_WIFI_MS)
+        led.on()
+        buzzer.on()
+        return
+    if aviso_wifi_pasos > 0 and time.ticks_diff(ahora, aviso_wifi_siguiente) >= 0:
+        aviso_wifi_pasos -= 1
+        if aviso_wifi_pasos == 0:
+            led.off()
+            buzzer.off()
+        else:
+            estado = 1 if aviso_wifi_pasos % 2 == 1 else 0
+            led.value(estado)
+            buzzer.value(estado)
+            aviso_wifi_siguiente = time.ticks_add(ahora, AVISO_WIFI_MS)
 
 
 # ---------- PROGRAMA PRINCIPAL ----------
@@ -232,15 +323,15 @@ print("Calibrando: no mueva la caja...")
 referencia = calibrar()
 ref_mag = magnitud(referencia)
 ref_x, ref_y = inclinaciones(referencia)
-print("Sistema listo")
-print("=" * 50)
-print("ALARMA SUENA SI:")
-print("  Golpe        fuerza mayor a %.1f g" % UMBRAL_GOLPE_G)
-print("  Vibración    varía más de %.2f g (%d veces en 0,3 s)" % (UMBRAL_VIBRACION_G, MUESTRAS_VIBRACION))
-print("  Inclinación  más de %d grados en X o en Y (suena mientras dure)" % UMBRAL_INCLINACION)
-print("  Caída libre  fuerza menor a %.1f g" % UMBRAL_CAIDA_G)
-print("(En reposo la fuerza es 1.0 g y la inclinación 0 grados)")
-print("=" * 50)
+inicio_ms = time.ticks_ms()
+print("=" * 88)
+print("SISTEMA LISTO | Caja: %s | Ruta: %s | Wi-Fi: %s" % (
+    DEVICE_ID, RUTA, "ACTIVO" if USAR_WIFI else "INACTIVO (USAR_WIFI=False)"
+))
+print("Umbrales: Golpe >%.1fg (Fuerte >=%.1fg) | Vibración >%.2fg | Inclinación >%d° | Caída <%.1fg" % (
+    UMBRAL_GOLPE_G, UMBRAL_FUERTE_G, UMBRAL_VIBRACION_G, UMBRAL_INCLINACION, UMBRAL_CAIDA_G
+))
+print("=" * 88)
 NOMBRES = {"normal": "normal", "vibracion": "VIBRACIÓN", "golpe": "GOLPE",
            "caida_libre": "CAÍDA LIBRE", "inclinacion": "INCLINACIÓN"}
 pico = 0
@@ -306,15 +397,16 @@ while True:
             incl_activa = True
             sonido_fuerte()
             ejes_activos = ejes
-            print(">>> ALARMA FUERTE: inclinación en %s (X %d, Y %d grados) - suena hasta enderezar" % (ejes, inc_x, inc_y))
+            log_tabla(ahora, "INCLINACIÓN", total, inc_x, inc_y,
+                      "Alarma continua (%s) | Cola: %d" % (ejes, len(pendientes)))
         elif ejes != ejes_activos:
             ejes_activos = ejes       # cambia el eje, pero el sonido NO se interrumpe
-            print("    Inclinación ahora en %s (X %d, Y %d grados)" % (ejes, inc_x, inc_y))
+            log_tabla(ahora, "INCLINACIÓN", total, inc_x, inc_y, "Cambio de eje: %s" % ejes)
     else:
         sin_incl += 1
         if incl_activa and sin_incl >= 3:      # 3 lecturas seguidas sin inclinación
             incl_activa = False
-            print("--- Inclinación normal: alarma detenida")
+            log_tabla(ahora, "INCL. FIN", total, inc_x, inc_y, "Caja enderezada, alarma detenida")
             if not fuerte_activa:
                 silencio()
 
@@ -327,9 +419,14 @@ while True:
         if enviar:
             ultimo[tipo] = ahora
             if not fuerte_activa and not incl_activa:
+                if aviso_wifi_pasos > 0:
+                    aviso_wifi_pasos = 0
+                    led.off()
                 sonido_suave()
                 fin_alarma = time.ticks_add(ahora, ALARMA_MS)
-            print(">>> ALARMA: %s | fuerza %.2f g | inclinación X %d, Y %d grados" % (NOMBRES[tipo], total or 0, inc_x, inc_y))
+            if tipo != "inclinacion" and not (total is not None and total >= UMBRAL_FUERTE_G):
+                log_tabla(ahora, NOMBRES[tipo], total, inc_x, inc_y,
+                          "Alarma suave (0,5s) | Cola: %d" % len(pendientes))
 
     # Golpe fuerte: fuerza de 3 g o más (el sonido B dura ALARMA_FUERTE_MS)
     fuerte = total is not None and total >= UMBRAL_FUERTE_G
@@ -338,7 +435,8 @@ while True:
         fuerte_activa = True
         sonido_fuerte()
         fin_alarma = time.ticks_add(ahora, ALARMA_FUERTE_MS)
-        print(">>> ALARMA FUERTE: golpe de %.2f g" % total)
+        log_tabla(ahora, "GOLPE FUERTE", total, inc_x, inc_y,
+                  "Alarma fuerte (2s) | Cola: %d" % len(pendientes))
 
     if (fuerte_activa or incl_activa) and SONIDO_FUERTE == "pulsos":
         buzzer.value((ahora // 150) % 2)
@@ -351,7 +449,7 @@ while True:
 
     if MOSTRAR_PANEL and time.ticks_diff(ahora, ultimo_panel) >= PANEL_MS:
         ultimo_panel = ahora
-        print("Fuerza máx: %.2f g | Inclinación X: %3d | Y: %3d grados | %s" % (pico, inc_x, inc_y, NOMBRES[tipo]))
+        log_tabla(ahora, NOMBRES[tipo], pico, inc_x, inc_y, "Cola: %d" % len(pendientes))
         pico = 0
 
     if enviar:
@@ -368,4 +466,5 @@ while True:
         }, ahora)
 
     enviar_pendientes(ahora)
+    actualizar_aviso_wifi(time.ticks_ms())
     time.sleep_ms(20)

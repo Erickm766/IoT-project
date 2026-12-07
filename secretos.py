@@ -1,7 +1,8 @@
-# NO subir este archivo a GitHub con datos reales
-WIFI_NOMBRE = ""
-WIFI_CLAVE = ""
-MQTT_HOST = ""
+
+WIFI_NOMBRE = "UTN"
+WIFI_CLAVE = "" #No tiene contraseña
+MQTT_HOST = "100.54.203.142"
 MQTT_PORT = 1883
-MQTT_USER = None
-MQTT_PASSWORD = None
+MQTT_USER = "iotcarga"
+MQTT_PASSWORD = "NKehpDUwMQdCcNxv"
+TOPIC = "carga/caja-01/eventos"
