@@ -106,75 +106,128 @@ def inclinaciones(a):
 
 
 # ---------- RED ----------
+# Sin Wi-Fi los eventos se guardan en memoria y se envían solos al volver la conexión.
+MAX_PENDIENTES = 100       # eventos que se guardan sin conexión (si se llena, se descartan los más viejos)
+ESPERA_REINTENTO_MS = 15000
+TIEMPO_WIFI_MS = 15000     # cuánto esperar al Wi-Fi antes de reintentar
+ENVIOS_POR_VUELTA = 5      # eventos guardados que se envían en cada vuelta
+
 cliente = None
+wifi = None
+conectando = False
+inicio_conexion = 0
 ultimo_intento = None
 hora_ok = False
+ref_epoch = 0
+ref_ticks = 0
+pendientes = []            # lista de (instante, tipo, mensaje)
 
 
-def conectar():
-    global cliente, hora_ok
-    import network
-    import ntptime
-    import secretos as s
-    from umqtt.simple import MQTTClient
-
-    wifi = network.WLAN(network.STA_IF)
-    wifi.active(True)
-    if not wifi.isconnected():
-        wifi.connect(s.WIFI_NOMBRE, s.WIFI_CLAVE)
-        for _ in range(20):
-            if wifi.isconnected():
-                break
-            time.sleep_ms(500)
-    if not wifi.isconnected():
-        raise OSError("sin Wi-Fi")
-    if not hora_ok:
-        ntptime.settime()
-        hora_ok = True
-    nuevo = MQTTClient(DEVICE_ID, s.MQTT_HOST, port=s.MQTT_PORT,
-                       user=s.MQTT_USER, password=s.MQTT_PASSWORD)
-    nuevo.connect()
-    cliente = nuevo
-    print("Conectado a Wi-Fi y MQTT")
-
-
-def fecha_hora():
+def fecha_de(instante):
+    """Fecha y hora en que ocurrió un evento. None si todavía no hay hora de internet."""
     if not hora_ok:
         return None
-    t = time.localtime(time.time() - 6 * 3600)   # Costa Rica
+    segundos = ref_epoch - int(time.ticks_diff(ref_ticks, instante) / 1000)
+    t = time.localtime(segundos - 6 * 3600)   # Costa Rica
     return "%04d-%02d-%02dT%02d:%02d:%02d-06:00" % t[:6]
 
 
-def publicar(evento):
-    global cliente, ultimo_intento
-    mensaje = json.dumps(evento)
+def conectar_red(ahora):
+    """Conecta al Wi-Fi y al bróker SIN detener la lectura del sensor. True si hay conexión."""
+    global cliente, wifi, conectando, inicio_conexion, ultimo_intento
+    global hora_ok, ref_epoch, ref_ticks
+    if cliente is not None:
+        if wifi is not None and not wifi.isconnected():
+            cliente = None                     # se cayó el Wi-Fi
+            print("Se perdió el Wi-Fi: los eventos se guardan")
+        else:
+            return True
+    if ultimo_intento is not None and time.ticks_diff(ahora, ultimo_intento) < ESPERA_REINTENTO_MS:
+        return False
+    import network
+    import secretos as s
+    if wifi is None:
+        wifi = network.WLAN(network.STA_IF)
+        wifi.active(True)
+    if not wifi.isconnected():
+        if not conectando:
+            wifi.connect(s.WIFI_NOMBRE, s.WIFI_CLAVE)
+            conectando = True
+            inicio_conexion = ahora
+        elif time.ticks_diff(ahora, inicio_conexion) > TIEMPO_WIFI_MS:
+            wifi.disconnect()
+            conectando = False
+            ultimo_intento = ahora
+        return False
+    conectando = False
+    if not hora_ok:
+        import ntptime
+        for _ in range(3):
+            try:
+                ntptime.settime()
+                ref_epoch = time.time()
+                ref_ticks = time.ticks_ms()
+                hora_ok = True
+                break
+            except Exception:
+                time.sleep_ms(300)
+        if not hora_ok:
+            print("No se pudo obtener la hora de internet: timestamp quedará vacío")
+    try:
+        from umqtt.simple import MQTTClient
+        nuevo = MQTTClient(DEVICE_ID, s.MQTT_HOST, port=s.MQTT_PORT,
+                           user=s.MQTT_USER, password=s.MQTT_PASSWORD)
+        nuevo.connect()
+        cliente = nuevo
+        print("Conectado a Wi-Fi y MQTT | eventos guardados por enviar: %d" % len(pendientes))
+        return True
+    except Exception as error:
+        print("Error de MQTT:", error)
+        ultimo_intento = ahora
+        return False
+
+
+def publicar(evento, instante):
+    """Guarda el evento y lo envía en cuanto haya conexión."""
     if MOSTRAR_JSON:
-        print(mensaje)
+        print(json.dumps(evento))
     if not USAR_WIFI:
         return
+    tipo = evento["tipo_evento"]
+    evento["timestamp"] = "@@HORA@@"
+    if len(pendientes) >= MAX_PENDIENTES:
+        for n, p in enumerate(pendientes):     # primero se descartan los eventos normales
+            if p[1] == "normal":
+                pendientes.pop(n)
+                break
+        else:
+            pendientes.pop(0)
+    pendientes.append((instante, tipo, json.dumps(evento)))
+    if cliente is None and tipo != "normal":
+        print("    Sin conexión: evento guardado (%d por enviar)" % len(pendientes))
+
+
+def enviar_pendientes(ahora):
+    global cliente, ultimo_intento
+    if not USAR_WIFI or not conectar_red(ahora):
+        return
+    enviados = 0
     try:
-        if cliente is None:
-            ahora = time.ticks_ms()
-            if ultimo_intento is not None and time.ticks_diff(ahora, ultimo_intento) < 30000:
-                return
-            ultimo_intento = ahora
-            conectar()
-            evento["timestamp"] = fecha_hora()
-            mensaje = json.dumps(evento)
-        cliente.publish(TOPIC, mensaje)
+        while pendientes and enviados < ENVIOS_POR_VUELTA:
+            instante, tipo, texto = pendientes[0]
+            hora = fecha_de(instante)
+            texto = texto.replace('"@@HORA@@"', '"%s"' % hora if hora else "null")
+            cliente.publish(TOPIC, texto)
+            pendientes.pop(0)
+            enviados += 1
     except Exception as error:
-        print("Error de red:", error)
+        print("Se perdió la conexión con el bróker:", error)
         cliente = None
+        ultimo_intento = ahora
 
 
 # ---------- PROGRAMA PRINCIPAL ----------
 iniciar_mpu()
-if USAR_WIFI:
-    try:
-        conectar()
-    except Exception as error:
-        print("Error de red:", error)
-
 print("Calibrando: no mueva la caja...")
 referencia = calibrar()
 ref_mag = magnitud(referencia)
@@ -305,13 +358,14 @@ while True:
         publicar({
             "device_id": DEVICE_ID,
             "ruta": RUTA,
-            "timestamp": fecha_hora(),
+            "timestamp": None,
             "origen": "real",
             "tipo_evento": tipo,
             "accel_g": accel,
             "gyro_dps": gyro,
             "vibracion": int(vibrando),
             "inclinacion": int(inclinado),
-        })
+        }, ahora)
 
+    enviar_pendientes(ahora)
     time.sleep_ms(20)
